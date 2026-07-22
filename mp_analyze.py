@@ -8,35 +8,10 @@ from tqdm import tqdm
 from utils import (
     load_and_normalize_wav,
     preprocess_atom,
-    save_sequence_json,
-    deduplicate_events
+    save_sequence_binary,
+    deduplicate_events,
+    split_into_overlapping_blocks
 )
-
-# --------------------------- 辅助分块函数 ---------------------------
-def split_into_overlapping_blocks(signal, block_size, overlap, device='cuda'):
-    """
-    将一维张量 signal 切成长度为 block_size 的块，相邻块重叠 overlap 个采样点。
-    """
-    hop = block_size - overlap
-    N = signal.shape[0]
-    starts = list(range(0, N, hop))
-    blocks = []
-    for s in starts:
-        end = s + block_size
-        if end <= N:
-            blocks.append(signal[s:end])
-        else:
-            # 最后一块不足，补零
-            chunk = signal[s:N]
-            pad_len = block_size - chunk.shape[0]
-            padded = torch.cat([chunk, torch.zeros(pad_len, device=device)])
-            blocks.append(padded)
-        if end >= N:
-            break
-    if not blocks:
-        blocks = [torch.zeros(block_size, device=device)]
-    return torch.stack(blocks), torch.tensor(starts, device=device)
-
 
 # --------------------------- 局部更新匹配追踪 (单块) ---------------------------
 def localized_matching_pursuit_block(
@@ -165,12 +140,12 @@ def main():
     parser = argparse.ArgumentParser(description="分块局部匹配追踪（闪电并行版）")
     parser.add_argument("src", help="源音频 WAV")
     parser.add_argument("atoms", nargs='+', help="原子音频文件列表")
-    parser.add_argument("-o", "--output", default="lightning_seq.json", help="输出 JSON 路径")
+    parser.add_argument("-o", "--output", default="lightning_seq.npz", help="输出 NPZ 路径")
     parser.add_argument("--block-sec", type=float, default=1.0, help="每块时长（秒），默认 1.0")
     parser.add_argument("--overlap-sec", type=float, default=None, help="块间重叠时长（秒）")
     parser.add_argument("--improvement-threshold", type=float, default=3e-5, help="能量相对改进阈值")
     parser.add_argument("--device", default="cuda", help="计算设备")
-    parser.add_argument("--time-tol", type=float, default=0.0001, help="去重容差")
+    parser.add_argument("--time-tol", type=float, default=1e-6, help="去重容差")
     # 新增控制并发数量的参数
     parser.add_argument("--workers", type=int, default=4, help="多线程并发数量（建议 4~8）")
     args = parser.parse_args()
@@ -241,7 +216,7 @@ def main():
     print(f"去重后事件总数: {len(all_events)}")
 
     # 6. 保存
-    save_sequence_json(all_events, args.atoms, fs, args.output)
+    save_sequence_binary(all_events, args.atoms, fs, args.output)
     print(f"结果已保存至 {args.output}")
 
 if __name__ == "__main__":

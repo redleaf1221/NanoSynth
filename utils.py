@@ -61,41 +61,65 @@ def save_sequence_json(events, atom_files, fs, output_path):
     with open(output_path, 'w') as f:
         json.dump(result, f, indent=2)
 
-def load_sequence_json(json_path):
-    """加载序列，返回 (events, atoms, fs)"""
-    with open(json_path, 'r') as f:
-        data = json.load(f)
-    events = data["events"]
-    atoms = data["atoms"]
-    fs = int(data["sample_rate"])
-    return events, atoms, fs
+def save_sequence_binary(events, atom_paths, fs, output_path):
+    """
+    将事件序列以压缩的 NumPy 二进制格式 (.npz) 保存
+    """
+    # 1. 转换为紧凑的一维 numpy 数组
+    times = np.array([ev['time'] for ev in events], dtype=np.float32)
+    amplitudes = np.array([ev['amplitude'] for ev in events], dtype=np.float32)
+    atom_indices = np.array([ev['atom_index'] for ev in events], dtype=np.int32)
+    
+    # 2. 准备元数据（元数据保存为 numpy 支持的类型）
+    meta_atoms = np.array(atom_paths)
+    meta_fs = np.array(fs, dtype=np.int32)
+    
+    # 3. 压缩打包保存
+    # 后缀建议使用 .npz
+    if not output_path.endswith('.npz'):
+        output_path = output_path.rsplit('.', 1)[0] + '.npz'
+        
+    np.savez_compressed(
+        output_path,
+        times=times,
+        amplitudes=amplitudes,
+        atom_indices=atom_indices,
+        atoms=meta_atoms,
+        fs=meta_fs
+    )
 
-# utils.py （添加）
+def load_sequence_binary(input_path):
+    data = np.load(input_path, allow_pickle=True)
+    times = data['times']
+    amplitudes = data['amplitudes']
+    atom_indices = data['atom_indices']
+    atom_paths = data['atoms'].tolist()
+    fs = int(data['fs'])
+    return times, amplitudes, atom_indices, atom_paths, fs
 
-def make_overlapping_blocks(signal, block_size, overlap, fs):
+def split_into_overlapping_blocks(signal, block_size, overlap, device='cuda'):
+    """
+    将一维张量 signal 切成长度为 block_size 的块，相邻块重叠 overlap 个采样点。
+    """
     hop = block_size - overlap
+    N = signal.shape[0]
+    starts = list(range(0, N, hop))
     blocks = []
-    starts = []
-    start = 0
-    while start < len(signal):
-        end = min(start + block_size, len(signal))
-        # 截取有效部分
-        chunk = signal[start:end]
-        # 不足 block_size 则补零
-        if len(chunk) < block_size:
-            pad = torch.zeros(block_size - len(chunk), dtype=signal.dtype, device=signal.device)
-            chunk = torch.cat([chunk, pad])
-        blocks.append(chunk)
-        starts.append(start)
-        if end == len(signal):
-            break   # 已经到达末尾
-        start += hop
-    
-    if not blocks:   # 处理完全空信号（极端情况）
-        padded = torch.zeros(block_size, dtype=signal.dtype, device=signal.device)
-        return padded.unsqueeze(0), torch.tensor([0])
-    
-    return torch.stack(blocks), torch.tensor(starts)
+    for s in starts:
+        end = s + block_size
+        if end <= N:
+            blocks.append(signal[s:end])
+        else:
+            # 最后一块不足，补零
+            chunk = signal[s:N]
+            pad_len = block_size - chunk.shape[0]
+            padded = torch.cat([chunk, torch.zeros(pad_len, device=device)])
+            blocks.append(padded)
+        if end >= N:
+            break
+    if not blocks:
+        blocks = [torch.zeros(block_size, device=device)]
+    return torch.stack(blocks), torch.tensor(starts, device=device)
 
 def deduplicate_events(events, atom_specific=True, time_tol=0.0001):
     """
