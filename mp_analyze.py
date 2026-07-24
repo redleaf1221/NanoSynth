@@ -3,7 +3,6 @@ import argparse
 import concurrent.futures
 import torch
 import torch.nn.functional as F
-import numpy as np
 from tqdm import tqdm
 from utils import (
     load_and_normalize_wav,
@@ -13,14 +12,15 @@ from utils import (
     split_into_overlapping_blocks
 )
 
+
 # --------------------------- 局部更新匹配追踪 (单块) ---------------------------
 def localized_matching_pursuit_block(
-    x_block,                # 块音频 (N,)
-    atoms,                  # 原子列表 [tensor(L1), ...]
-    atom_energies,          # 各原子能量列表
-    fs,                     # 采样率
-    improvement_threshold=1e-6,
-    device='cuda'
+        x_block,  # 块音频 (N,)
+        atoms,  # 原子列表 [tensor(L1), ...]
+        atom_energies,  # 各原子能量列表
+        fs,  # 采样率
+        improvement_threshold=1e-6,
+        device='cuda'
 ):
     """
     对单个音频块运行基于互相关高速维护的匹配追踪。(已移除块内进度条，优化了张量更新)
@@ -76,7 +76,7 @@ def localized_matching_pursuit_block(
         # 4. 更新残差
         L = atom_lengths[k]
         atom = atoms[k]
-        r[t:t+L] -= a * atom
+        r[t:t + L] -= a * atom
 
         # 5. 局部更新互相关 (优化一：使用切片进行向量化赋值，替代原有的 for 循环)
         update_start = max(0, t - max_L + 1)
@@ -85,15 +85,15 @@ def localized_matching_pursuit_block(
             r_seg_start = update_start
             r_seg_end = update_end + max_L - 1
             r_seg = r[r_seg_start:r_seg_end]
-            
+
             cross_seg = F.conv1d(r_seg.view(1, 1, -1), kernels).squeeze(0)  # (K, seg_len)
             seg_len = cross_seg.shape[1]
-            
+
             # 【优化一】直接切片写回，消除 GPU 与 CPU 间的 for 循环发射开销
-            cross[:, update_start:update_start+seg_len] = cross_seg
+            cross[:, update_start:update_start + seg_len] = cross_seg
 
         # 6. 检查能量改进
-        E_after = torch.sum(r**2).item()
+        E_after = torch.sum(r ** 2).item()
         improvement = (E_before - E_after) / E_before if E_before > 0 else 0
         E_before = E_after
 
@@ -110,7 +110,7 @@ def process_block_wrapper(args_tuple):
     包装器函数，供多线程使用。
     """
     i, block, block_start, atom_list, atom_energies, fs, threshold, device = args_tuple
-    
+
     # 【优化二】如果使用 GPU，为每个线程分配独立的 CUDA 流，实现内核级并发
     if device.type == 'cuda':
         stream = torch.cuda.Stream(device=device)
@@ -127,11 +127,11 @@ def process_block_wrapper(args_tuple):
             improvement_threshold=threshold,
             device=device
         )
-        
+
     # 将相对时间转为绝对时间
     for ev in blk_events:
         ev["time"] = round(ev["time"] + block_start / fs, 8)
-        
+
     return i, blk_events
 
 
@@ -168,7 +168,7 @@ def main():
     # 2. 确定重叠大小
     if args.overlap_sec is None:
         overlap_samples = max_atom_len
-        print(f"自动设置重叠 = 最长原子时长 ({overlap_samples/fs:.3f}s)")
+        print(f"自动设置重叠 = 最长原子时长 ({overlap_samples / fs:.3f}s)")
     else:
         overlap_samples = int(args.overlap_sec * fs)
         if overlap_samples < max_atom_len:
@@ -181,7 +181,8 @@ def main():
     # 3. 分块
     blocks, starts = split_into_overlapping_blocks(x, block_size, overlap_samples, device)
     num_blocks = blocks.shape[0]
-    print(f"音频总长 {x.shape[0]/fs:.2f}s，分为 {num_blocks} 块，块长 {args.block_sec}s，重叠 {overlap_samples/fs:.3f}s")
+    print(
+        f"音频总长 {x.shape[0] / fs:.2f}s，分为 {num_blocks} 块，块长 {args.block_sec}s，重叠 {overlap_samples / fs:.3f}s")
 
     # 4. 多线程处理所有块
     all_events = []
@@ -190,13 +191,13 @@ def main():
         for i in range(num_blocks)
     ]
 
-    max_workers = min(args.workers, num_blocks)
+    max_workers = int(min(args.workers, num_blocks))
     print(f"\n--- 开始多线程并行处理 (并发数: {max_workers}) ---")
 
     # 使用线程池并发执行
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(process_block_wrapper, task): task for task in tasks}
-        
+
         try:
             # 使用 tqdm 提供干净清晰的总进度条
             with tqdm(total=num_blocks, desc="Processing Blocks", unit="block") as pbar:
@@ -218,6 +219,7 @@ def main():
     # 6. 保存
     save_sequence_binary(all_events, args.atoms, fs, args.output)
     print(f"结果已保存至 {args.output}")
+
 
 if __name__ == "__main__":
     main()

@@ -6,6 +6,7 @@ from scipy.io import wavfile
 import numpy as np
 from utils import preprocess_atom, load_sequence_binary
 
+
 def main():
     parser = argparse.ArgumentParser(description="高效（向量化）匹配追踪音频合成器")
     parser.add_argument("src_npz", help="分析生成的序列文件 (.npz)")
@@ -59,7 +60,7 @@ def main():
 
         # 在 GPU 上构建该原子的冲激序列
         impulse_train = torch.zeros(base_out_len, dtype=torch.float32, device=device)
-        
+
         # 使用 index_put_ 并启用 accumulate=True 叠加同一采样点上的多个原子
         impulse_train.index_put_((idxs_k,), amps_k, accumulate=True)
 
@@ -84,6 +85,7 @@ def main():
     y_np = y.cpu().numpy().astype(np.float32)
     wavfile.write(args.out_wav, fs, y_np)
     print(f"合成完成：{args.out_wav}（采样率 {fs} Hz，已处理 {num_events} 个事件）")
+
 
 if __name__ == "__main__":
     main()
