@@ -10,7 +10,7 @@
 
 分析音频,输出包含原子种类,播放时间与强度的事件序列.带GPU加速.
 
-`python mp_analyze.py '.\input\目标音频.wav' '.\atoms\原子1.wav' '.\atoms\原子2.wav' ...(更多原子)... -o 'outputs\analyze输出.json'`
+`python mp_analyze.py '.\input\目标音频.wav' '.\atoms\原子1.wav' '.\atoms\原子2.wav' ...(更多原子)... -o 'outputs\analyze输出.npz'`
 
 剩余参数见python文件.
 
@@ -18,7 +18,7 @@
 
 根据事件列表与原子,合成出对应音频.
 
-`python np_synthesize.py .\outputs\analyze输出.json .\synth\合成.wav`
+`python np_synthesize.py .\outputs\analyze输出.npz .\synth\合成.wav`
 
 ## 杂谈
 
