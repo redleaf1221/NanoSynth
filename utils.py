@@ -61,6 +61,15 @@ def save_sequence_json(events, atom_files, fs, output_path):
     with open(output_path, 'w') as f:
         json.dump(result, f, indent=2)
 
+def load_sequence_json(input_path):
+    """从 JSON 文件加载分析结果"""
+    with open(input_path, 'r') as f:
+        data = json.load(f)
+    fs = int(data['sample_rate'])
+    atom_files = data['atoms']
+    events = data['events']
+    return events, atom_files, fs
+
 def save_sequence_binary(events, atom_paths, fs, output_path):
     """
     将事件序列以压缩的 NumPy 二进制格式 (.npz) 保存

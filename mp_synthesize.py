@@ -51,7 +51,8 @@ def main():
         mask = (atom_indices == k)
         if not mask.any():
             continue
-
+        print(f"处理原子 {k}，事件数: {mask.sum().item()}")
+        
         idxs_k = sample_indices[mask]
         amps_k = amps[mask]
 

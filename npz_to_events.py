@@ -3,6 +3,7 @@ import argparse
 import numpy as np
 from utils import load_sequence_binary, save_sequence_json
 
+
 def main():
     parser = argparse.ArgumentParser(description="将紧凑的NPZ文件转换为JSON便于处理")
     parser.add_argument("src_npz", help="分析生成的序列文件 (.npz)")
@@ -18,6 +19,7 @@ def main():
             "amplitude": float(a),
             "atom_index": int(idx)
         })
+    print(len(events))
 
     save_sequence_json(events, atom_paths, fs, args.out_json)
 

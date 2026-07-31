@@ -15,17 +15,13 @@ from utils import (
 
 # --------------------------- 局部更新匹配追踪 (单块) ---------------------------
 def localized_matching_pursuit_block(
-        x_block,  # 块音频 (N,)
-        atoms,  # 原子列表 [tensor(L1), ...]
-        atom_energies,  # 各原子能量列表
-        fs,  # 采样率
-        improvement_threshold=1e-6,
-        device='cuda'
+    x_block,                
+    atoms,                  
+    atom_energies,          
+    fs,                     
+    improvement_threshold=1e-6,
+    device='cuda'
 ):
-    """
-    对单个音频块运行基于互相关高速维护的匹配追踪。(已移除块内进度条，优化了张量更新)
-    返回该块内的事件列表，time 为相对于块起始的时间（秒）。
-    """
     K = len(atoms)
     N = x_block.shape[0]
     max_L = max(v.shape[0] for v in atoms)
@@ -33,7 +29,6 @@ def localized_matching_pursuit_block(
     if valid_len <= 0:
         return []
 
-    # 填充原子到相同长度以进行批卷积
     padded_atoms = torch.zeros((K, max_L), device=device)
     atom_lengths = []
     for i, v in enumerate(atoms):
@@ -41,64 +36,63 @@ def localized_matching_pursuit_block(
         padded_atoms[i, :L] = v
         atom_lengths.append(L)
 
-    kernels = padded_atoms.unsqueeze(1)  # (K, 1, max_L)
+    kernels = padded_atoms.unsqueeze(1) 
 
-    # 初始残差、互相关
     r = x_block.clone()
-    cross = F.conv1d(r.view(1, 1, -1), kernels).squeeze(0)  # (K, valid_len)
+    cross = F.conv1d(r.view(1, 1, -1), kernels).squeeze(0)
 
     events = []
-    E_before = torch.dot(r, r).item()
+    # 仅在最开始算一次初始能量（不在循环内）
+    E_current = torch.sum(r**2).item()
 
     while True:
-        # 1. 找最大值
+        # --- 同步点 1：等待 GPU 找到最大值 ---
         max_val, max_idx_2d = cross.view(-1).max(dim=0)
-        if max_val.item() <= 0:
+        
+        # 将结果拉回 CPU（不可避免，因为下一步要用来切片和计算）
+        max_val_float = max_val.item()
+        if max_val_float <= 0:
             break
 
-        k = max_idx_2d // valid_len
-        t = max_idx_2d % valid_len
-        k, t = k.item(), t.item()
-        max_val = max_val.item()
+        k_int = max_idx_2d.item() // valid_len
+        t_int = max_idx_2d.item() % valid_len
 
-        # 2. 计算强度 (非负)
-        a = max(0.0, max_val / atom_energies[k])
+        # 计算强度 (非负)
+        a = max(0.0, max_val_float / atom_energies[k_int])
         if a == 0.0:
             break
 
-        # 3. 记录事件（块内相对时间）
+        # 记录事件
         events.append({
-            "time": t / fs,
+            "time": t_int / fs,
             "amplitude": a,
-            "atom_index": k
+            "atom_index": k_int
         })
 
-        # 4. 更新残差
-        L = atom_lengths[k]
-        atom = atoms[k]
-        r[t:t + L] -= a * atom
+        # 更新残差
+        L = atom_lengths[k_int]
+        r[t_int:t_int+L] -= a * atoms[k_int]
 
-        # 5. 局部更新互相关 (优化一：使用切片进行向量化赋值，替代原有的 for 循环)
-        update_start = max(0, t - max_L + 1)
-        update_end = min(valid_len, t + max_L)
+        # 局部更新互相关
+        update_start = max(0, t_int - max_L + 1)
+        update_end = min(valid_len, t_int + max_L)
         if update_start < update_end:
             r_seg_start = update_start
             r_seg_end = update_end + max_L - 1
             r_seg = r[r_seg_start:r_seg_end]
+            
+            cross_seg = F.conv1d(r_seg.view(1, 1, -1), kernels).squeeze(0)  
+            cross[:, update_start:update_start+cross_seg.shape[1]] = cross_seg
 
-            cross_seg = F.conv1d(r_seg.view(1, 1, -1), kernels).squeeze(0)  # (K, seg_len)
-            seg_len = cross_seg.shape[1]
-
-            # 【优化一】直接切片写回，消除 GPU 与 CPU 间的 for 循环发射开销
-            cross[:, update_start:update_start + seg_len] = cross_seg
-
-        # 6. 检查能量改进
-        E_after = torch.sum(r ** 2).item()
-        improvement = (E_before - E_after) / E_before if E_before > 0 else 0
-        E_before = E_after
+        # --- 魔法优化：消除同步点 2 ---
+        # 根据匹配追踪的几何正交投影性质，能量的精确衰减量为 a * cross_max
+        delta_E = a * max_val_float
+        
+        improvement = delta_E / E_current if E_current > 0 else 0
+        E_current -= delta_E  # 纯 CPU 标量更新，无任何 GPU 同步开销
 
         # 停止条件：改进极小
-        if improvement < improvement_threshold:
+        if improvement < improvement_threshold or E_current <= 0:
             break
 
     return events
