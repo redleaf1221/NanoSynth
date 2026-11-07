@@ -18,7 +18,7 @@
 
 根据事件列表与原子,合成出对应音频.
 
-`python np_synthesize.py .\outputs\analyze输出.npz .\synth\合成.wav`
+`python mp_synthesize.py .\outputs\analyze输出.npz .\synth\合成.wav`
 
 ## 杂谈
 

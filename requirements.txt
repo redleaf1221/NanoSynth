@@ -1,5 +1,5 @@
-torch~=2.7.0+cu128
-tqdm~=4.67.3
-numpy~=2.2.6
-scipy~=1.15.3
+torch
+tqdm
+numpy
+scipy
 librosa
