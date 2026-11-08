@@ -19,8 +19,11 @@ def localized_matching_pursuit_block(
     atoms,                  
     atom_energies,          
     fs,                     
-    improvement_threshold=1e-6,
-    device='cuda'
+    energy_threshold=1e-6,
+    device='cuda',
+    trace=False,
+    trace_prefix="",
+    status_bar=None,
 ):
     K = len(atoms)
     N = x_block.shape[0]
@@ -44,6 +47,23 @@ def localized_matching_pursuit_block(
     events = []
     # 仅在最开始算一次初始能量（不在循环内）
     E_current = torch.sum(r**2).item()
+    E0 = E_current
+
+    pbar = status_bar
+    own_bar = False
+    if trace and pbar is None:
+        pbar = tqdm(total=None, desc="匹配追踪", unit=" 事件",
+                    mininterval=0.2, leave=False)
+        own_bar = True
+
+    def show_status(total: int, delta: float, ratio: float, note: str = "") -> None:
+        if pbar is not None:
+            pbar.set_postfix_str(
+                f"{trace_prefix}原子={total} 改进={delta:.2e} 残差={ratio:.2e}{note}"
+            )
+
+    if trace:
+        show_status(0, 0.0, 1.0 if E0 > 0 else 0.0)
 
     while True:
         # --- 同步点 1：等待 GPU 找到最大值 ---
@@ -52,6 +72,9 @@ def localized_matching_pursuit_block(
         # 将结果拉回 CPU（不可避免，因为下一步要用来切片和计算）
         max_val_float = max_val.item()
         if max_val_float <= 0:
+            if trace:
+                show_status(len(events), 0.0,
+                            E_current / E0 if E0 > 0 else 0.0, " 停止(残差为0)")
             break
 
         k_int = max_idx_2d.item() // valid_len
@@ -60,6 +83,21 @@ def localized_matching_pursuit_block(
         # 计算强度 (非负)
         a = max(0.0, max_val_float / atom_energies[k_int])
         if a == 0.0:
+            if trace:
+                show_status(len(events), 0.0,
+                            E_current / E0 if E0 > 0 else 0.0, " 停止(幅度为0)")
+            break
+
+        # --- 魔法优化：消除同步点 2 ---
+        # 根据匹配追踪的几何正交投影性质，能量的精确衰减量为 a * cross_max
+        delta_E = a * max_val_float
+
+        # 停止条件：这个原子能消除的绝对能量小于阈值
+        if delta_E < energy_threshold:
+            if trace:
+                show_status(len(events), delta_E,
+                            E_current / E0 if E0 > 0 else 0.0,
+                            f" 停止(阈值={energy_threshold:g})")
             break
 
         # 记录事件
@@ -84,17 +122,20 @@ def localized_matching_pursuit_block(
             cross_seg = F.conv1d(r_seg.view(1, 1, -1), kernels).squeeze(0)  
             cross[:, update_start:update_start+cross_seg.shape[1]] = cross_seg
 
-        # --- 魔法优化：消除同步点 2 ---
-        # 根据匹配追踪的几何正交投影性质，能量的精确衰减量为 a * cross_max
-        delta_E = a * max_val_float
-        
-        improvement = delta_E / E_current if E_current > 0 else 0
         E_current -= delta_E  # 纯 CPU 标量更新，无任何 GPU 同步开销
-
-        # 停止条件：改进极小
-        if improvement < improvement_threshold or E_current <= 0:
+        if E_current <= 0:
+            if trace:
+                show_status(len(events), delta_E, 0.0, " 停止(能量耗尽)")
             break
 
+        if trace:
+            show_status(len(events), delta_E,
+                        E_current / E0 if E0 > 0 else 0.0)
+        if own_bar:
+            pbar.update(1)
+
+    if own_bar:
+        pbar.close()
     return events
 
 
@@ -103,7 +144,7 @@ def process_block_wrapper(args_tuple):
     """
     包装器函数，供多线程使用。
     """
-    i, block, block_start, atom_list, atom_energies, fs, threshold, device = args_tuple
+    i, block, block_start, atom_list, atom_energies, fs, threshold, device, trace, status_bar = args_tuple
 
     # 【优化二】如果使用 GPU，为每个线程分配独立的 CUDA 流，实现内核级并发
     if device.type == 'cuda':
@@ -111,15 +152,21 @@ def process_block_wrapper(args_tuple):
         with torch.cuda.stream(stream):
             blk_events = localized_matching_pursuit_block(
                 block, atom_list, atom_energies, fs,
-                improvement_threshold=threshold,
-                device=device
+                energy_threshold=threshold,
+                device=device,
+                trace=trace,
+                trace_prefix=f"[block {i}] ",
+                status_bar=status_bar,
             )
         stream.synchronize()  # 确保该流的计算在此线程结束前完成
     else:
         blk_events = localized_matching_pursuit_block(
             block, atom_list, atom_energies, fs,
-            improvement_threshold=threshold,
-            device=device
+            energy_threshold=threshold,
+            device=device,
+            trace=trace,
+            trace_prefix=f"[block {i}] ",
+            status_bar=status_bar,
         )
 
     # 将相对时间转为绝对时间
@@ -137,11 +184,15 @@ def main():
     parser.add_argument("-o", "--output", default="lightning_seq.npz", help="输出 NPZ 路径")
     parser.add_argument("--block-sec", type=float, default=1.0, help="每块时长（秒），默认 1.0")
     parser.add_argument("--overlap-sec", type=float, default=None, help="块间重叠时长（秒）")
-    parser.add_argument("--improvement-threshold", type=float, default=3e-5, help="能量相对改进阈值")
+    parser.add_argument("--energy-threshold", "--improvement-threshold",
+                        dest="energy_threshold", type=float, default=1e-2,
+                        help="绝对能量改进阈值")
     parser.add_argument("--device", default="cuda", help="计算设备")
     parser.add_argument("--time-tol", type=float, default=1e-6, help="去重容差")
     # 新增控制并发数量的参数
-    parser.add_argument("--workers", type=int, default=4, help="多线程并发数量（建议 4~8）")
+    parser.add_argument("--workers", type=int, default=4, help="多线程并发数量")
+    parser.add_argument("--trace", action="store_true",
+                        help="用 tqdm 状态栏显示当前块的原子总数 / 改进能量 / 残差")
     args = parser.parse_args()
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -180,29 +231,34 @@ def main():
 
     # 4. 多线程处理所有块
     all_events = []
+    max_workers = int(min(args.workers, num_blocks))
+    if args.trace and max_workers > 1:
+        print("[!] --trace 只支持单 worker，已强制 --workers 1")
+        max_workers = 1
+    print(f"\n--- 开始多线程并行处理 (并发数: {max_workers}) ---")
+
+    pbar = tqdm(total=num_blocks, desc="Processing Blocks", unit="block")
     tasks = [
-        (i, blocks[i], starts[i].item(), atom_list, atom_energies, fs, args.improvement_threshold, device)
+        (i, blocks[i], starts[i].item(), atom_list, atom_energies, fs,
+         args.energy_threshold, device, args.trace, pbar if args.trace else None)
         for i in range(num_blocks)
     ]
 
-    max_workers = int(min(args.workers, num_blocks))
-    print(f"\n--- 开始多线程并行处理 (并发数: {max_workers}) ---")
-
-    # 使用线程池并发执行
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(process_block_wrapper, task): task for task in tasks}
-
-        try:
-            # 使用 tqdm 提供干净清晰的总进度条
-            with tqdm(total=num_blocks, desc="Processing Blocks", unit="block") as pbar:
+    try:
+        # 使用线程池并发执行
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(process_block_wrapper, task): task for task in tasks}
+            try:
                 for future in concurrent.futures.as_completed(futures):
                     i, blk_events = future.result()
                     all_events.extend(blk_events)
                     pbar.update(1)
-        except KeyboardInterrupt:
-            # 优雅处理 Ctrl+C，保留目前已经算出的事件结果
-            print("\n[!] 检测到手动中断(KeyboardInterrupt)！正在终止新任务，保留已完成数据...")
-            executor.shutdown(wait=False, cancel_futures=True)
+            except KeyboardInterrupt:
+                # 优雅处理 Ctrl+C，保留目前已经算出的事件结果
+                print("\n[!] 检测到手动中断(KeyboardInterrupt)！正在终止新任务，保留已完成数据...")
+                executor.shutdown(wait=False, cancel_futures=True)
+    finally:
+        pbar.close()
 
     print(f"\n所有块处理结束，合并前事件总数: {len(all_events)}")
 
