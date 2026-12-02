@@ -19,7 +19,8 @@ def localized_matching_pursuit_block(
     atoms,                  
     atom_energies,          
     fs,                     
-    energy_threshold=1e-6,
+    threshold=1e-6,
+    noise_floor=0.0,
     device='cuda',
     trace=False,
     trace_prefix="",
@@ -48,6 +49,7 @@ def localized_matching_pursuit_block(
     # 仅在最开始算一次初始能量（不在循环内）
     E_current = torch.sum(r**2).item()
     E0 = E_current
+    denom = E0 + float(noise_floor)
 
     pbar = status_bar
     own_bar = False
@@ -56,10 +58,10 @@ def localized_matching_pursuit_block(
                     mininterval=0.2, leave=False)
         own_bar = True
 
-    def show_status(total: int, delta: float, ratio: float, note: str = "") -> None:
+    def show_status(total: int, improvement: float, ratio: float, note: str = "") -> None:
         if pbar is not None:
             pbar.set_postfix_str(
-                f"{trace_prefix}原子={total} 改进={delta:.2e} 残差={ratio:.2e}{note}"
+                f"{trace_prefix}原子={total} 改进={improvement:.2e} 残差={ratio:.2e}{note}"
             )
 
     if trace:
@@ -92,12 +94,13 @@ def localized_matching_pursuit_block(
         # 根据匹配追踪的几何正交投影性质，能量的精确衰减量为 a * cross_max
         delta_E = a * max_val_float
 
-        # 停止条件：这个原子能消除的绝对能量小于阈值
-        if delta_E < energy_threshold:
+        improvement = delta_E / denom if denom > 0 else 0.0
+        # 停止条件：改进能量 / (原始残差能量 + 底噪) 小于阈值
+        if denom <= 0 or improvement < threshold:
             if trace:
-                show_status(len(events), delta_E,
+                show_status(len(events), improvement,
                             E_current / E0 if E0 > 0 else 0.0,
-                            f" 停止(阈值={energy_threshold:g})")
+                            f" 停止(阈值={threshold:g})")
             break
 
         # 记录事件
@@ -125,11 +128,11 @@ def localized_matching_pursuit_block(
         E_current -= delta_E  # 纯 CPU 标量更新，无任何 GPU 同步开销
         if E_current <= 0:
             if trace:
-                show_status(len(events), delta_E, 0.0, " 停止(能量耗尽)")
+                show_status(len(events), improvement, 0.0, " 停止(能量耗尽)")
             break
 
         if trace:
-            show_status(len(events), delta_E,
+            show_status(len(events), improvement,
                         E_current / E0 if E0 > 0 else 0.0)
         if own_bar:
             pbar.update(1)
@@ -144,7 +147,7 @@ def process_block_wrapper(args_tuple):
     """
     包装器函数，供多线程使用。
     """
-    i, block, block_start, atom_list, atom_energies, fs, threshold, device, trace, status_bar = args_tuple
+    i, block, block_start, atom_list, atom_energies, fs, threshold, noise_floor, device, trace, status_bar = args_tuple
 
     # 【优化二】如果使用 GPU，为每个线程分配独立的 CUDA 流，实现内核级并发
     if device.type == 'cuda':
@@ -152,7 +155,8 @@ def process_block_wrapper(args_tuple):
         with torch.cuda.stream(stream):
             blk_events = localized_matching_pursuit_block(
                 block, atom_list, atom_energies, fs,
-                energy_threshold=threshold,
+                threshold=threshold,
+                noise_floor=noise_floor,
                 device=device,
                 trace=trace,
                 trace_prefix=f"[block {i}] ",
@@ -162,7 +166,8 @@ def process_block_wrapper(args_tuple):
     else:
         blk_events = localized_matching_pursuit_block(
             block, atom_list, atom_energies, fs,
-            energy_threshold=threshold,
+            threshold=threshold,
+            noise_floor=noise_floor,
             device=device,
             trace=trace,
             trace_prefix=f"[block {i}] ",
@@ -184,15 +189,16 @@ def main():
     parser.add_argument("-o", "--output", default="lightning_seq.npz", help="输出 NPZ 路径")
     parser.add_argument("--block-sec", type=float, default=1.0, help="每块时长（秒），默认 1.0")
     parser.add_argument("--overlap-sec", type=float, default=None, help="块间重叠时长（秒）")
-    parser.add_argument("--energy-threshold", "--improvement-threshold",
-                        dest="energy_threshold", type=float, default=1e-2,
-                        help="绝对能量改进阈值")
+    parser.add_argument("--threshold", type=float, default=1e-4,
+                        help="改进能量/(原始残差能量+底噪) 的阈值")
+    parser.add_argument("--noise-floor", type=float, default=1e-4,
+                        help="底噪常数，加到原始残差能量分母上，默认 1e-4")
     parser.add_argument("--device", default="cuda", help="计算设备")
     parser.add_argument("--time-tol", type=float, default=1e-6, help="去重容差")
     # 新增控制并发数量的参数
     parser.add_argument("--workers", type=int, default=4, help="多线程并发数量")
     parser.add_argument("--trace", action="store_true",
-                        help="用 tqdm 状态栏显示当前块的原子总数 / 改进能量 / 残差")
+                        help="用 tqdm 状态栏显示当前块的原子总数 / 改进比例 / 残差")
     args = parser.parse_args()
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
@@ -240,7 +246,8 @@ def main():
     pbar = tqdm(total=num_blocks, desc="Processing Blocks", unit="block")
     tasks = [
         (i, blocks[i], starts[i].item(), atom_list, atom_energies, fs,
-         args.energy_threshold, device, args.trace, pbar if args.trace else None)
+         args.threshold, args.noise_floor, device,
+         args.trace, pbar if args.trace else None)
         for i in range(num_blocks)
     ]
 
